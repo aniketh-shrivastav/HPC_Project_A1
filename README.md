@@ -26,8 +26,13 @@ To understand performance bottlenecks, the code was instrumented with a **custom
 - A `ScopedTimer` object was added at the beginning of each major function.  
 - When the function starts, the timer records the time.  
 - When the function ends, the timer records the duration and updates global statistics.  
-- At the end of execution, a profiling report is printed with total time spent in each function.  
+- At the end of execution, a profiling report is printed with total time spent in each function.
 
+ **Time Complexity**
+ O((N^2)logN + QKN)
+
+ **Space Complexity**
+ O(N^2)
 
 **To Compile:** 
 g++ -O2 -std=c++17 fma_sequential.cpp -o fma_sequential  
