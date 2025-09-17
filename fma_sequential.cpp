@@ -9,7 +9,7 @@ struct Point {
 double sqr(double x){ return x*x; }
 double dist(const Point &a, const Point &b){ return sqrt(sqr(a.x - b.x) + sqr(a.y - b.y)); }
 
-// Linear regression to compute slope of y vs x arrays (must be same length >= 2)
+// Linear regression to compute slope of y vs x arrays
 double linear_slope(const vector<double>& xs, const vector<double>& ys) {
     int n = xs.size();
     if (n < 2) return 0.0;
@@ -48,7 +48,7 @@ vector<double> compute_logM_for_tau(const vector<vector<double>>& s_for_each_p, 
     vector<double> logM(K);
     for (int k = 0; k < K; ++k) {
         double M = compute_M_for_tau(s_for_each_p[k], tau);
-        if (M <= 0) logM[k] = -1e300; // handle possible 0
+        if (M <= 0) logM[k] = -1e300;
         else logM[k] = log(M);
     }
     return logM;
@@ -191,10 +191,10 @@ int main() {
     }
 
     // pList: masses (p values). choose K values - must be >= 2 for regression.
-    vector<int> pList = {2, 4, 8, 16, 32, 64, 128, 256, 512, 1024}; // example; choose appropriate range for your data
+    vector<int> pList = {2, 4, 8, 16, 32, 64, 128, 256, 512, 1024}; 
 
     // qList: moments q to analyze
-    vector<double> qList = {-5.0, -2.0, -1.0, 0.0, 1.0, 2.0, 5.0}; // q=1 special handling omitted
+    vector<double> qList = {-5.0, -2.0, -1.0, 0.0, 1.0, 2.0, 5.0};
 
     cout << "Running sequential FMA (N=" << N << ", K=" << pList.size() << ")\n";
 
