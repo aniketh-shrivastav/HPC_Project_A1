@@ -1,0 +1,560 @@
+// fma_hybrid_advanced.cpp
+//
+// Hybrid MPI + OpenMP implementation of the Fixed-Mass Algorithm (FMA)
+// with advanced OpenMP + MPI constructs.
+//
+// Compile (example with MPICH / OpenMPI + GCC):
+//   mpicxx -O3 -std=c++17 -fopenmp fma_hybrid_advanced.cpp -o fma_hybrid
+//
+// Run:
+//   mpirun -np 4 ./fma_hybrid
+//
+
+#include <bits/stdc++.h>
+#include <mpi.h>
+#include <filesystem>
+#ifdef USE_GDAL
+#include <gdal_priv.h>
+#include <cpl_conv.h>
+#endif
+#ifdef _OPENMP
+  #include <omp.h>
+#endif
+
+using namespace std;
+namespace fs = std::filesystem;
+
+// ---------------------- Utility types ----------------------
+struct Point {
+    double x, y;
+};
+
+inline double sqr(double x){ return x*x; }
+
+inline double dist(const Point &a, const Point &b){
+    return sqrt(sqr(a.x - b.x) + sqr(a.y - b.y));
+}
+
+// Linear regression to compute slope of y vs x arrays
+double linear_slope(const vector<double>& xs, const vector<double>& ys) {
+    int n = (int)xs.size();
+    if (n < 2) return 0.0;
+    double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+
+    for (int i = 0; i < n; ++i) {
+        sx  += xs[i];
+        sy  += ys[i];
+        sxx += xs[i] * xs[i];
+        sxy += xs[i] * ys[i];
+    }
+
+    double denom = n * sxx - sx * sx;
+    if (fabs(denom) < 1e-15) return 0.0;
+    double slope = (n * sxy - sx * sy) / denom;
+    return slope;
+}
+
+// ---------------------- Parallel helpers ----------------------
+//
+// slope_for_tau_parallel:
+//   Computes slope(log M vs log p) for a given tau, where
+//   M(p, tau) = (1/N) * sum_i s_i(p)^(-tau).
+//   s_local[k][li] contains the radius for pList[k] and local point index li.
+//
+double slope_for_tau_parallel(const vector<vector<double>>& s_local,
+                              const vector<int>& pList,
+                              double tau,
+                              int N_global,
+                              MPI_Comm comm)
+{
+    int K = (int)pList.size();
+    int local_N = (int)s_local[0].size();
+
+    vector<double> local_sums(K, 0.0);
+    vector<double> global_sums(K, 0.0);
+
+    double* local_sums_arr = local_sums.data();
+
+    #pragma omp parallel for schedule(static) reduction(+:local_sums_arr[:K])
+    for (int k = 0; k < K; ++k) {
+        const auto &sv = s_local[k];
+        for (int i = 0; i < local_N; ++i) {
+            double s = sv[i];
+            if (s > 0.0) {
+                local_sums_arr[k] += pow(s, -tau);
+            }
+        }
+    }
+    MPI_Request req;
+    MPI_Allreduce(local_sums.data(), global_sums.data(), K,
+                   MPI_DOUBLE, MPI_SUM, comm);
+
+    // In this code structure we immediately wait, but this pattern
+    // allows overlap with computation if you later add work here.
+
+    // Build log M and log p arrays
+    vector<double> logM(K), logp(K);
+    for (int k = 0; k < K; ++k) {
+        double M = global_sums[k] / (double)N_global;
+        if (M <= 0.0) logM[k] = -1e300;
+        else          logM[k] = log(M);
+        logp[k] = log((double)pList[k]);
+    }
+
+    // Filter invalid entries (where logM is ~ -inf) and compute slope
+    vector<double> xs, ys;
+    xs.reserve(K);
+    ys.reserve(K);
+    for (int k = 0; k < K; ++k) {
+        if (logM[k] < -1e200) continue;
+        xs.push_back(logp[k]);
+        ys.push_back(logM[k]);
+    }
+    if ((int)xs.size() < 2) return 0.0;
+
+    return linear_slope(xs, ys);
+}
+
+// Find tau_q such that slope(log M vs log p) == (1 - q)
+// Binary search on tau in [tau_min, tau_max]; slope evaluation is parallel.
+double find_tau_for_q_parallel(const vector<vector<double>>& s_local,
+                               const vector<int>& pList,
+                               double q,
+                               int N_global,
+                               MPI_Comm comm,
+                               double tau_min = -50.0,
+                               double tau_max = 50.0,
+                               int max_iters = 60,
+                               double tol = 1e-6)
+{
+    double target = 1.0 - q;
+
+    double lo = tau_min;
+    double hi = tau_max;
+    double slo = slope_for_tau_parallel(s_local, pList, lo, N_global, comm);
+    double shi = slope_for_tau_parallel(s_local, pList, hi, N_global, comm);
+
+    // Expand interval if target not bracketed
+    for (int expand = 0; expand < 4; ++expand) {
+        if (target >= min(slo, shi) && target <= max(slo, shi))
+            break;
+        lo *= 2.0;
+        hi *= 2.0;
+        slo = slope_for_tau_parallel(s_local, pList, lo, N_global, comm);
+        shi = slope_for_tau_parallel(s_local, pList, hi, N_global, comm);
+    }
+
+    double mid = 0.0;
+    for (int iter = 0; iter < max_iters; ++iter) {
+        mid = 0.5 * (lo + hi);
+        double smid = slope_for_tau_parallel(s_local, pList, mid, N_global, comm);
+        double diff = smid - target;
+        if (fabs(diff) < tol) break;
+
+        // Decide which side to move, accounting for monotonicity
+        if (slo < shi) {
+            // slope increases with tau
+            if (smid < target) {
+                lo = mid; slo = smid;
+            } else {
+                hi = mid; shi = smid;
+            }
+        } else {
+            // slope decreases with tau
+            if (smid > target) {
+                lo = mid; slo = smid;
+            } else {
+                hi = mid; shi = smid;
+            }
+        }
+    }
+    return mid;
+}
+
+// ---------------------- Main parallel FMA ----------------------
+struct FMAResult {
+    vector<double> taus;
+    vector<double> Dq;
+    vector<double> qList;
+};
+
+// ---------------------- Dataset loading ----------------------
+// Simple CSV/TSV/whitespace loader: expects two numeric columns per line (x y)
+static vector<Point> load_points_from_text_file(const fs::path& file, size_t maxPoints = 0) {
+    vector<Point> pts;
+    pts.reserve(1024);
+    ifstream in(file);
+    if (!in.is_open()) {
+        throw runtime_error("Failed to open file: " + file.string());
+    }
+    string line;
+    while (getline(in, line)) {
+        if (line.empty()) continue;
+        // Replace commas with spaces for flexibility
+        for (char &c : line) if (c == ',') c = ' ';
+        istringstream iss(line);
+        double x, y;
+        if (!(iss >> x >> y)) {
+            // skip header or malformed line
+            continue;
+        }
+        pts.push_back({x, y});
+        if (maxPoints && pts.size() >= maxPoints) break;
+    }
+    return pts;
+}
+
+#ifdef USE_GDAL
+// GeoTIFF loader (requires GDAL). Extracts point coordinates from pixel centers.
+// Options: stride sampling to limit point count; maxPoints cap across files.
+static vector<Point> load_points_from_tif_dir(const fs::path& dir, int stride = 64, size_t maxPoints = 50000) {
+    vector<Point> pts; pts.reserve(8192);
+    GDALAllRegister();
+    size_t added = 0;
+    for (auto &entry : fs::directory_iterator(dir)) {
+        if (!entry.is_regular_file()) continue;
+        auto p = entry.path();
+        auto ext = p.extension().string();
+        transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+        if (ext != ".tif" && ext != ".tiff") continue;
+
+        GDALDataset *ds = (GDALDataset*)GDALOpen(p.string().c_str(), GA_ReadOnly);
+        if (!ds) continue;
+
+        double gt[6];
+        if (ds->GetGeoTransform(gt) != CE_None) {
+            // default to pixel coordinates if no geotransform
+            gt[0] = 0; gt[1] = 1; gt[2] = 0; gt[3] = 0; gt[4] = 0; gt[5] = -1; // simple grid
+        }
+
+        int width = ds->GetRasterXSize();
+        int height = ds->GetRasterYSize();
+        GDALRasterBand *band = ds->GetRasterBand(1);
+        int hasNoData = 0;
+        double noData = band ? band->GetNoDataValue(&hasNoData) : 0.0;
+
+        vector<float> scanline(width);
+        for (int y = 0; y < height; y += max(1, stride)) {
+            if (band) {
+                CPLErr err = band->RasterIO(GF_Read, 0, y, width, 1, scanline.data(), width, 1, GDT_Float32, 0, 0);
+                if (err != CE_None) continue;
+            }
+            for (int x = 0; x < width; x += max(1, stride)) {
+                if (band) {
+                    float v = scanline[x];
+                    if (hasNoData && v == (float)noData) continue;
+                    // optionally skip zeros if desired; keep all by default
+                }
+                // Convert pixel (x+0.5, y+0.5) to geospatial coordinates
+                double px = x + 0.5;
+                double py = y + 0.5;
+                double X = gt[0] + px*gt[1] + py*gt[2];
+                double Y = gt[3] + px*gt[4] + py*gt[5];
+                pts.push_back({X, Y});
+                if (maxPoints && ++added >= maxPoints) break;
+            }
+            if (maxPoints && added >= maxPoints) break;
+        }
+        GDALClose(ds);
+        if (maxPoints && added >= maxPoints) break;
+    }
+    return pts;
+}
+#endif
+
+static bool has_tif_files(const fs::path& dir) {
+    if (!fs::exists(dir) || !fs::is_directory(dir)) return false;
+    for (auto &entry : fs::directory_iterator(dir)) {
+        if (!entry.is_regular_file()) continue;
+        auto ext = entry.path().extension().string();
+        transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+        if (ext == ".tif" || ext == ".tiff") return true;
+    }
+    return false;
+}
+
+static vector<Point> load_points_entry(int rank,
+                                       const optional<fs::path>& inputFile,
+                                       const optional<fs::path>& inputDir,
+                                       const optional<fs::path>& tifDir,
+                                       size_t maxPoints,
+                                       int tifStride) {
+    vector<Point> pts;
+    if (rank == 0) {
+        if (inputFile) {
+            pts = load_points_from_text_file(*inputFile, maxPoints);
+        } else if (inputDir) {
+            // Aggregate all supported text files in directory
+            for (auto &entry : fs::directory_iterator(*inputDir)) {
+                if (!entry.is_regular_file()) continue;
+                auto ext = entry.path().extension().string();
+                transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+                if (ext == ".csv" || ext == ".tsv" || ext == ".txt" || ext == ".dat") {
+                    auto partial = load_points_from_text_file(entry.path(), maxPoints ? (maxPoints - pts.size()) : 0);
+                    pts.insert(pts.end(), partial.begin(), partial.end());
+                    if (maxPoints && pts.size() >= maxPoints) break;
+                }
+            }
+        }
+#ifdef USE_GDAL
+        else if (tifDir) {
+            pts = load_points_from_tif_dir(*tifDir, tifStride, maxPoints);
+        }
+#else
+        else if (tifDir) {
+            // GDAL not enabled: leave empty so caller can fallback
+        }
+#endif
+    }
+    return pts;
+}
+
+FMAResult run_fma_parallel(const vector<Point>& pts,
+                           const vector<int>& pList,
+                           const vector<double>& qList,
+                           MPI_Comm comm)
+{
+    int rank, size;
+    MPI_Comm_rank(comm, &rank);
+    MPI_Comm_size(comm, &size);
+
+    int N = (int)pts.size();
+    int K = (int)pList.size();
+
+    // Block distribution of points among MPI ranks
+    int base = N / size;
+    int rem  = N % size;
+    int istart = rank * base + min(rank, rem);
+    int local_N = base + (rank < rem ? 1 : 0);
+    int iend = istart + local_N;
+
+    // s_local[k][li] : radius for pList[k] and local index li
+    vector<vector<double>> s_local(K, vector<double>(local_N));
+
+    // Precompute maximum p so we only need smallest maxP distances
+    int maxP = 1;
+    for (int p : pList) {
+        if (p > maxP) maxP = p;
+    }
+
+    // ---------------- Step 1: distance computation & radii ----------------
+    //
+    // Advanced sorting:
+    //   - compute all distances
+    //   - use nth_element to ensure first maxP distances are the smallest
+    //   - sort only the first maxP elements
+    //
+    // This avoids full O(N log N) sort of all N-1 distances per point.
+
+    #pragma omp parallel
+    {
+        vector<double> dists;
+        dists.reserve(N - 1);
+
+        #pragma omp for schedule(dynamic,4)
+        for (int li = 0; li < local_N; ++li) {
+            int i = istart + li;
+            dists.clear();
+            dists.resize(N - 1);
+
+            int idx = 0;
+            for (int j = 0; j < N; ++j) {
+                if (j == i) continue;
+                dists[idx++] = dist(pts[i], pts[j]);
+            }
+
+            // We only need up to the maxP-th nearest neighbour.
+            int needed = min(maxP, (int)dists.size());
+
+            if (needed > 0) {
+                // Partition so that the first 'needed' elements are the smallest.
+                std::nth_element(dists.begin(),
+                                 dists.begin() + (needed - 1),
+                                 dists.end());
+                // Now sort only the first 'needed' elements.
+                std::sort(dists.begin(), dists.begin() + needed);
+            } else {
+                continue;
+            }
+
+            for (int k = 0; k < K; ++k) {
+                int p = pList[k];
+                if (p < 1) p = 1;
+                int ridx = p - 1;
+                if (ridx >= needed)
+                    ridx = needed - 1;
+
+                double s = dists[ridx];
+                if (s <= 0.0) s = 1e-12;
+                s_local[k][li] = s;
+            }
+        }
+    }
+
+    // ---------------- Step 2: tau_q & D_q for each q ----------------
+    int Q = (int)qList.size();
+    vector<double> taus(Q), Dq(Q);
+
+    for (int qi = 0; qi < Q; ++qi) {
+        double q = qList[qi];
+        double tau_q = find_tau_for_q_parallel(s_local, pList, q, N, comm);
+        taus[qi] = tau_q;
+        if (fabs(q - 1.0) > 1e-12)
+            Dq[qi] = tau_q / (q - 1.0);
+        else
+            Dq[qi] = numeric_limits<double>::quiet_NaN();
+
+        if (rank == 0) {
+            cout << "q=" << q << "  tau=" << tau_q
+                 << "  Dq=" << Dq[qi] << "\n";
+        }
+    }
+
+    return {taus, Dq, qList};
+}
+
+// ---------------------- Example main ----------------------
+int main(int argc, char** argv) {
+    // Advanced MPI init: request thread support for OpenMP + MPI hybrid
+    int provided = 0;
+    MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
+    if (provided < MPI_THREAD_FUNNELED) {
+        // In practice you might handle this more gracefully.
+        fprintf(stderr, "ERROR: MPI implementation does not support MPI_THREAD_FUNNELED\n");
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+
+    MPI_Comm comm = MPI_COMM_WORLD;
+
+    int rank, size;
+    MPI_Comm_rank(comm, &rank);
+    MPI_Comm_size(comm, &size);
+
+    ios::sync_with_stdio(false);
+    cin.tie(nullptr);
+
+    auto print_usage = [&](){
+        if (rank == 0) {
+            cout << "Usage: mpirun -np <ranks> ./fma_hybrid [options]\n"
+                 << "Options:\n"
+                 << "  --input-file <path>    Text file with x y per line\n"
+                 << "  --input-dir  <path>    Directory of text files (csv/tsv/txt/dat)\n"
+                 << "  --tif-dir    <path>    Directory of GeoTIFF tiles (requires -DUSE_GDAL)\n"
+                 << "  --max-points <N>       Limit number of points loaded (default 0=all)\n"
+                 << "  --tif-stride <S>       Subsample stride for GeoTIFF (default 64)\n"
+                 << "  --random     <N>       Generate N random points (fallback)\n";
+        }
+    };
+
+    // Parse simple flags
+    optional<fs::path> optInputFile;
+    optional<fs::path> optInputDir;
+    optional<fs::path> optTifDir;
+    size_t maxPoints = 0;
+    int tifStride = 64;
+    int randomN = -1;
+    for (int i = 1; i < argc; ++i) {
+        string a = argv[i];
+        auto need_val = [&](int i){ return i + 1 < argc; };
+        if (a == "--input-file" && need_val(i)) { optInputFile = fs::path(argv[++i]); }
+        else if (a == "--input-dir" && need_val(i)) { optInputDir = fs::path(argv[++i]); }
+        else if (a == "--tif-dir" && need_val(i)) { optTifDir = fs::path(argv[++i]); }
+        else if (a == "--max-points" && need_val(i)) { maxPoints = (size_t)stoll(argv[++i]); }
+        else if (a == "--tif-stride" && need_val(i)) { tifStride = stoi(argv[++i]); }
+        else if (a == "--random" && need_val(i)) { randomN = stoi(argv[++i]); }
+        else if (a == "-h" || a == "--help") { print_usage(); MPI_Finalize(); return 0; }
+    }
+
+    // If no inputs provided, auto-detect dataset folder wth_n60w120 and use GeoTIFFs
+    if (!optInputFile && !optInputDir && !optTifDir && randomN < 0) {
+        fs::path rel = fs::path("wth_n60w120");
+        if (has_tif_files(rel)) {
+            optTifDir = rel;
+        } else {
+            // Try absolute path used in this workspace
+            fs::path abs = fs::path("c:/Users/Aniketh/HPC_Project/wth_n60w120");
+            if (has_tif_files(abs)) optTifDir = abs;
+        }
+    }
+
+    vector<Point> pts;
+    try {
+        // Rank 0 loads; then broadcast
+        vector<Point> loaded = load_points_entry(rank, optInputFile, optInputDir, optTifDir, maxPoints, tifStride);
+        if (rank == 0) {
+            if (loaded.empty() && randomN <= 0) {
+                // Fallback to random if nothing loaded and no explicit random count
+                randomN = 10000;
+            }
+            if (!loaded.empty()) {
+                pts = std::move(loaded);
+            } else if (randomN > 0) {
+                pts.reserve(randomN);
+                std::mt19937_64 rng(1234567);
+                std::uniform_real_distribution<double> U(0.0, 1.0);
+                for (int i = 0; i < randomN; ++i) pts.push_back({U(rng), U(rng)});
+            }
+        }
+    } catch (const std::exception& ex) {
+        if (rank == 0) {
+            cerr << "Error while loading dataset: " << ex.what() << "\n";
+            print_usage();
+        }
+        MPI_Abort(comm, 1);
+    }
+
+    // Broadcast points to all ranks
+    int N_local = (rank == 0 ? (int)pts.size() : 0);
+    MPI_Bcast(&N_local, 1, MPI_INT, 0, comm);
+    if (rank != 0) pts.resize(N_local);
+    if (N_local == 0) {
+        if (rank == 0) cerr << "No points available. Exiting.\n";
+        MPI_Finalize();
+        return 1;
+    }
+    // pack x,y into contiguous buffer for broadcast
+    vector<double> buf;
+    if (rank == 0) {
+        buf.resize(2 * (size_t)N_local);
+        for (int i = 0; i < N_local; ++i) { buf[2*i] = pts[i].x; buf[2*i+1] = pts[i].y; }
+    } else {
+        buf.resize(2 * (size_t)N_local);
+    }
+    MPI_Bcast(buf.data(), (int)buf.size(), MPI_DOUBLE, 0, comm);
+    if (rank != 0) {
+        for (int i = 0; i < N_local; ++i) pts[i] = {buf[2*i], buf[2*i+1]};
+    }
+
+    // pList: masses
+    vector<int> pList = {2, 4, 8, 16, 32, 64, 128, 256, 512, 1024};
+
+    // qList: moments q to analyze
+    vector<double> qList = {-5.0, -2.0, -1.0, 0.0, 1.0, 2.0, 5.0};
+
+    if (rank == 0) {
+        cout << "Running hybrid MPI+OpenMP FMA (N=" << pts.size()
+             << ", K=" << pList.size()
+             << ", MPI ranks=" << size;
+        #ifdef _OPENMP
+            cout << ", OMP threads=" << omp_get_max_threads();
+        #endif
+        cout << ")\n";
+    }
+
+    double t0 = MPI_Wtime();
+    FMAResult res = run_fma_parallel(pts, pList, qList, comm);
+    double t1 = MPI_Wtime();
+
+    if (rank == 0) {
+        cout << "\nResults summary:\n";
+        for (size_t i = 0; i < res.qList.size(); ++i) {
+            cout << "q="   << res.qList[i]
+                 << "  tau=" << res.taus[i]
+                 << "  Dq="  << res.Dq[i] << "\n";
+        }
+        cout << "\nTotal wall time: " << (t1 - t0) << " s\n";
+    }
+
+    MPI_Finalize();
+    return 0;
+}
